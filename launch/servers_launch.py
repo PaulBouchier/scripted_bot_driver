@@ -19,6 +19,30 @@ def generate_launch_description():
         description='Default rotational full speed, rad/s'
     )
 
+    steering_mode_arg = DeclareLaunchArgument(
+        'steering_mode',
+        default_value='proportional',
+        description="drive_waypoints steering law: 'proportional' or 'bang_bang'"
+    )
+
+    heading_source_arg = DeclareLaunchArgument(
+        'heading_source',
+        default_value='odom_fused',
+        description="drive_waypoints heading: 'odom_fused' (odom yaw + learned map offset) or 'map'"
+    )
+
+    heading_kp_arg = DeclareLaunchArgument(
+        'heading_kp',
+        default_value='0.6',
+        description='drive_waypoints proportional steering gain, 1/s'
+    )
+
+    heading_kd_arg = DeclareLaunchArgument(
+        'heading_kd',
+        default_value='0.0',
+        description='drive_waypoints yaw-rate damping gain, s'
+    )
+
     drive_waypoints_node = Node(
         package='scripted_bot_driver',
         executable='drive_waypoints',
@@ -27,13 +51,21 @@ def generate_launch_description():
         emulate_tty=True,
         parameters=[{
             'speed_default': LaunchConfiguration('speed_default'),
-            'rot_speed_default': LaunchConfiguration('rot_speed_default')
+            'rot_speed_default': LaunchConfiguration('rot_speed_default'),
+            'steering_mode': LaunchConfiguration('steering_mode'),
+            'heading_source': LaunchConfiguration('heading_source'),
+            'heading_kp': LaunchConfiguration('heading_kp'),
+            'heading_kd': LaunchConfiguration('heading_kd')
         }]
     )
 
     return LaunchDescription([
         speed_default_arg,
         rot_speed_default_arg,
+        steering_mode_arg,
+        heading_source_arg,
+        heading_kp_arg,
+        heading_kd_arg,
         drive_waypoints_node,
         Node(
             package='scripted_bot_driver',

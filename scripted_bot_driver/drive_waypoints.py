@@ -9,12 +9,18 @@ from rclpy.executors import MultiThreadedExecutor
 from rcl_interfaces.msg import ParameterDescriptor
 
 from scripted_bot_driver.move_parent import MoveParent
+from scripted_bot_driver.steering import bang_bang_steer, HeadingEstimator, proportional_steer
 from scripted_bot_interfaces.msg import WaypointsDebug
 
 err_circle_default = 1.0    # meters, distance within which we consider goal achieved
-dead_zone = pi / 90  # deadzone is +/- this for disablig angular rotation
-angular_control_zone = pi / 6.0  # modulate angular velocity according to error inside the control zone
 downramp = 0.75       # downramp is distance at which speed is reduced to slow
+
+# steering defaults (see steering.py)
+steering_mode_default = 'proportional'   # 'proportional' or 'bang_bang' (original behavior)
+heading_source_default = 'odom_fused'    # 'odom_fused' (odom yaw + learned map offset) or 'map'
+heading_kp_default = 0.6                 # 1/s, turn rate per rad of bearing error
+heading_kd_default = 0.0                 # s, yaw-rate damping
+offset_tau_default = 3.0                 # s, time constant of map-odom heading offset filter
 
 class TargetXY():
     def __init__(self, target_x, target_y):
@@ -32,10 +38,44 @@ class DriveWaypoints(MoveParent):
         self.err_circle = self.get_parameter('err_circle_param').value
         self.get_logger().info('DriveWaypoints err_circle: {}'.format(self.err_circle))
         self.get_logger().info('speed_default: {}, rot_speed_default: {}'.format(self.speed, self.rot_speed))
+
+        self.declare_parameter('steering_mode', steering_mode_default,
+                               ParameterDescriptor(description="'proportional' or 'bang_bang'"))
+        self.declare_parameter('heading_source', heading_source_default,
+                               ParameterDescriptor(description="'odom_fused' or 'map'"))
+        self.declare_parameter('heading_kp', heading_kp_default,
+                               ParameterDescriptor(description='proportional steering gain, 1/s'))
+        self.declare_parameter('heading_kd', heading_kd_default,
+                               ParameterDescriptor(description='yaw-rate damping gain, s'))
+        self.declare_parameter('offset_tau', offset_tau_default,
+                               ParameterDescriptor(
+                                   description='map-odom heading offset filter time constant, s'))
+        # the estimator persists across goals so the learned offset survives turns in place
+        self.estimator = HeadingEstimator()
+        self.read_steering_params()
+
         self.debug_msg = WaypointsDebug()
         self.debug_pub = self.create_publisher(WaypointsDebug, 'waypoints_debug', 10)
 
         self.create_action_server('drive_waypoints')
+
+    def read_steering_params(self):
+        self.steering_mode = self.get_parameter('steering_mode').value
+        if self.steering_mode not in ('proportional', 'bang_bang'):
+            self.get_logger().warn("unknown steering_mode '{}', using proportional".format(
+                self.steering_mode))
+            self.steering_mode = 'proportional'
+        self.heading_source = self.get_parameter('heading_source').value
+        if self.heading_source not in ('odom_fused', 'map'):
+            self.get_logger().warn("unknown heading_source '{}', using odom_fused".format(
+                self.heading_source))
+            self.heading_source = 'odom_fused'
+        self.heading_kp = float(self.get_parameter('heading_kp').value)
+        self.heading_kd = float(self.get_parameter('heading_kd').value)
+        self.estimator.offset_tau = float(self.get_parameter('offset_tau').value)
+        self.get_logger().info('steering_mode: {} heading_source: {} kp: {} kd: {} offset_tau: {}'.format(
+            self.steering_mode, self.heading_source, self.heading_kp, self.heading_kd,
+            self.estimator.offset_tau))
 
     def parse_argv(self, argv):
         self.get_logger().info('parsing move_spec {}'.format(argv))
@@ -46,6 +86,7 @@ class DriveWaypoints(MoveParent):
         num_points = 0
         self.target_list = []
         self.set_defaults()
+        self.read_steering_params()
 
         if (len(argv) < 2):
             self.get_logger().fatal('Incorrect number of args given to DriveWaypoints: {}'.format(len(argv)))
@@ -133,17 +174,13 @@ class DriveWaypoints(MoveParent):
             return True
 
         # turn toward target if needed. Don't turn if within the error circle
-        if (self.bearing < dead_zone and self.bearing > -dead_zone) or (self.distance < self.err_circle):
-            angular = self.slew_rot(0.0)
+        if self.distance < self.err_circle:
+            angular = 0.0
+        elif self.steering_mode == 'bang_bang':
+            angular = bang_bang_steer(self.bearing, self.rot_speed, self.low_rot_speed)
         else:
-            if (self.bearing > angular_control_zone):
-                angular = self.rot_speed
-            elif (self.bearing > dead_zone):
-                angular = self.low_rot_speed
-            elif (self.bearing < -angular_control_zone):
-                angular = -self.rot_speed
-            elif (self.bearing < -dead_zone):
-                angular = -self.low_rot_speed
+            angular = proportional_steer(self.bearing, self.odom.twist.twist.angular.z,
+                                         self.heading_kp, self.heading_kd, self.rot_speed)
 
         # set linear speed, slow down on approach
         if self.distance < downramp:
@@ -177,8 +214,15 @@ class DriveWaypoints(MoveParent):
         compass_heading = self.normalize(euler_angles[2])
         heading2compass_offset = heading - compass_heading
 
+        # learn the map-odom offset and pick the heading used for steering
+        now = self.get_clock().now().nanoseconds * 1e-9
+        self.estimator.update(heading, compass_heading, self.odom.twist.twist.linear.x,
+                              self.odom.twist.twist.angular.z, now)
+        fused_heading = self.estimator.heading(compass_heading, heading)
+        steer_heading = fused_heading if self.heading_source == 'odom_fused' else heading
+
         # from dpa page: target_angle = (90 - (atan2(yd,xd)*(180/PI))) - (heading*(180/PI));
-        bearing = atan2(y_dist, x_dist) - heading
+        bearing = atan2(y_dist, x_dist) - steer_heading
         bearing_normalized = self.normalize(bearing)
         at_target = self.target_acquired(distance, last_distance)
 
@@ -198,6 +242,12 @@ class DriveWaypoints(MoveParent):
         self.debug_msg.heading = heading
         self.debug_msg.compass_heading = compass_heading
         self.debug_msg.heading2compass_offset = heading2compass_offset
+        self.debug_msg.robot_x = self.map.pose.position.x
+        self.debug_msg.robot_y = self.map.pose.position.y
+        self.debug_msg.fused_heading = fused_heading
+        self.debug_msg.heading_offset = self.estimator.offset
+        self.debug_msg.offset_valid = self.estimator.valid
+        self.debug_msg.commanded_angular = self.commandedAngular   # last command sent
         self.debug_pub.publish(self.debug_msg)
 
 
